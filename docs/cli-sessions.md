@@ -59,9 +59,12 @@ at8KiB, not silently truncated. Tail polling runs no faster than1 second and onl
 while visible; unsubscribe cancels pending reads without ending a shared screen.
 Limits/strict field enums live in the [generated contract](../contracts/README.md).
 
-Public artifacts are exactly `/api/cli-profiles/v1/manifest.json`, `manifest.sig`,
-`claude-native-v1.json`, `codex-native-v1.json`, sourced from
-`assets/cli-profiles/v1/` and copied by the Dockerfile. GET/HEAD provide exact bytes,
+Old Mac brokers use `/api/cli-profiles/v1/`; new brokers use `/api/cli-profiles/v2/`.
+Each URL prefix serves exactly `manifest.json`, `manifest.sig`, `claude-native-v1.json`
+and `codex-native-v1.json` from its own directory under `assets/cli-profiles/`.
+Provider IDs and filenames do not change. The version is part of the cache URL;
+there is no redirect, fallback or borrowing of files from the other version. An
+incomplete bundle fails closed only for its own version. GET/HEAD provide exact bytes,
 SHA256 ETags,304 and a five-minute revalidation cache; no authentication/cookies,
 arbitrary path, redirects, decompression or signing are used. JSON files are
 bounded at65536 bytes each and the raw Ed25519 signature is exactly64 bytes.
@@ -72,11 +75,14 @@ schema, sequence, expiry, security floor and revocations before parse/activation
 The private release signer stays in a dedicated development Mac Keychain item and
 must never enter API assets, environment, NAS, Git or client builds.
 
-Installed release baseline: sequence1/securityFloor1, keyID `release-v1`,30-day
-signed lifetime. Its profile data is public, not proof of arbitrary future vendor
-compatibility. Native policy/operations/ceilings remain authoritative. Refresh the
-signed manifest before expiry through the Mac release workflow; never recreate a
-missing release key or silently lower the security floor.
+Keep v1 profile bytes compatible with the old decoder: renew its signed manifest
+without adding profile fields. In v2, a signed profile may carry `additionalVersions`:
+exact qualified versions in addition to its existing minimum/maximum range.
+For Codex the base remains `0.166.0` through `0.166.0`, with exactly `0.172.0`
+added in v2. Intervening versions are not qualified. The API serves opaque bytes;
+the broker enforces this policy. Renew each signed manifest before its own expiry
+through the Mac release workflow; never recreate a missing release key or lower
+the security floor. Never reuse one bundle's manifest or signature for the other.
 
 ## Verification
 

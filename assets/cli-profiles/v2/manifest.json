@@ -1,0 +1,26 @@
+{
+  "expiresAt" : 1803832375,
+  "issuedAt" : 1796056375,
+  "keyID" : "release-v1",
+  "minimumBrokerVersion" : 2,
+  "profiles" : [
+    {
+      "byteCount" : 1657,
+      "id" : "claude-native-v1",
+      "path" : "claude-native-v1.json",
+      "sha256" : "acb6a57b5c0a988d8e3e3a3e505a862c0a0ba3ca370d2a7e94133a99650b428d"
+    },
+    {
+      "byteCount" : 1941,
+      "id" : "codex-native-v1",
+      "path" : "codex-native-v1.json",
+      "sha256" : "22b12934e559e4c9b7e7f7e947bd3e4a106229f7ce067711bebbf04c05f7a98f"
+    }
+  ],
+  "revokedProfileIDs" : [
+
+  ],
+  "schemaVersion" : 1,
+  "securityFloor" : 1,
+  "sequence" : 3
+}

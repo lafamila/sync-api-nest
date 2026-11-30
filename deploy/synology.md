@@ -31,6 +31,30 @@ curl -fsS http://127.0.0.1:3053/api/health
 
 스크립트는 Sync 앱 컨테이너만 교체한다. 기본 공개 포트는 localhost3053이며 HTTPS 역방향 프록시를 통해 노출한다. PostgreSQL/Redis/TURN은 별도로 준비한다. 런타임 env의 비밀 값은 빌드 인자/로그에 출력하지 않는다.
 
+## 공개 CLI 프로필 503
+
+`GET /api/cli-profiles/v1/manifest.json` 또는 `/api/cli-profiles/v2/manifest.json`의 `Signed CLI profiles are not available` 응답은 **요청한 버전의 파일 4개 또는 디렉터리 경로**가 읽기 검사를 통과하지 못했다는 뜻이다. 다른 버전이 정상이어도 대체하지 않는다. 이 503만으로 누락과 권한 오류를 구분할 수 없다. 서명 검증·만료 판정은 클라이언트가 하므로 서버가 보내는 이 503의 원인이 아니다.
+
+기존 Dockerfile은 `assets` 전체를 복사한 뒤 `USER node`로 전환했지만 그 사용자로 읽기를 검사하지 않았다. 현재 Dockerfile은 [버전별 공개 파일 4개](../docs/cli-sessions.md)만 각 디렉터리에 복사하고, 상위 assets 디렉터리는 0755, 파일은 0444로 설정한다. 소유자는 root로 두며 node에게 쓰기 권한을 주지 않는다. 마지막 단계에서 `node`가 실제 서비스로 두 버전의 manifest를 각각 읽고 하나라도 실패하면 빌드가 실패한다. 이 검사는 DB·네트워크·서명키나 앱 기동이 필요 없고 릴리스 서명의 유효성을 보증하지 않는다. 아래 Jest 테스트가 각 버전의 공개키 서명과 프로필 해시를 별도로 검증한다.
+
+저장소 루트에서 Docker 없이 현재 checkout과 오류 경로를 확인할 수 있다:
+
+```sh
+npm run build
+node dist/cli-profiles/check-public-assets.js
+node --test scripts/check-public-assets.test.mjs
+npm test -- --runTestsByPath test/cli-profile.spec.ts
+```
+
+checkout 통과는 실행 중인 이미지의 증거가 아니다. 운영 진단 시 아래 읽기 전용 명령으로 이미지 ID를 배포 기록과 비교하고 작업 디렉터리(기본 `/app`), 사용자, assets 경로를 덮는 마운트 여부를 확인한다. 새 검사기가 포함된 이미지라면 두 번째 명령으로 실행 중인 파일시스템도 점검할 수 있다. 이전 이미지에서 검사기 자체가 없는 것은 프로필 파일 누락과 구분한다.
+
+```sh
+docker inspect --format '{{.Image}} {{.Config.WorkingDir}} {{.Config.User}} {{range .Mounts}}{{.Destination}} {{end}}' sync-api
+docker exec --user node sync-api node dist/cli-profiles/check-public-assets.js
+```
+
+실제 이미지·마운트를 확인하기 전에는 NAS checkout 권한이나 오래된 이미지를 원인으로 단정하지 않는다. 앱 전체에 재귀 chmod를 적용하거나 root로 실행하거나 공개 응답에 내부 경로를 추가하지 않는다.
+
 ## npm 다운로드 타임아웃
 
 Dockerfile의 세 `npm ci`는 공식 레지스트리 요청에 재시도5회를 적용한다. lockfile/integrity/TLS 검증은 유지하고, 최종 설치 실패를 무시하지 않는다. 이는 일시적인 연결 오류에 대한 재시도이며 NAS의 DNS·라우팅·프록시 문제를 해결했다는 뜻은 아니다.

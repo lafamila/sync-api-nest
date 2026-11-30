@@ -1,6 +1,6 @@
 {
-  "expiresAt" : 1796172198,
-  "issuedAt" : 1793580198,
+  "expiresAt" : 1803831741,
+  "issuedAt" : 1796055741,
   "keyID" : "release-v1",
   "minimumBrokerVersion" : 1,
   "profiles" : [
@@ -22,5 +22,5 @@
   ],
   "schemaVersion" : 1,
   "securityFloor" : 1,
-  "sequence" : 1
+  "sequence" : 2
 }

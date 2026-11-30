@@ -38,6 +38,7 @@ jobs:
       - run: npm run test:turn-config
       - run: npm run test:integration
       - run: npm run build
+      - run: node --test scripts/check-public-assets.test.mjs
 
   browser:
     runs-on: ubuntu-latest

@@ -83,7 +83,7 @@ Native mobile CLI list/send, separately negotiated CLI Chat1, additive migration
 All routes use `/api`. Browser auth uses the HttpOnly `sync_session` cookie and a strict `sync_csrf` double-submit cookie on mutations. Native clients send only their opaque value in `X-Sync-Session`. Device-changing native operations additionally require a one-use P-256 proof.
 
 - `GET /api/health`, `GET /api/config`
-- `GET|HEAD /api/cli-profiles/v1/{manifest.json,manifest.sig,claude-native-v1.json,codex-native-v1.json}` (public signed data only)
+- `GET|HEAD /api/cli-profiles/{v1,v2}/{manifest.json,manifest.sig,claude-native-v1.json,codex-native-v1.json}` (public signed data only; old Mac uses v1, new broker uses v2; no cross-version fallback)
 - `POST|GET /api/session/oidc/start`, `GET /api/session/oidc/callback`, `POST /api/session/oidc/complete`
 - `GET /api/session/me`, `POST /api/session/logout`
 - `POST /api/devices/challenge`, `POST|GET /api/devices`, `DELETE /api/devices/:id`
