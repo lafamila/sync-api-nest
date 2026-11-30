@@ -78,6 +78,9 @@ describe('public opaque signed CLI profile artifacts',()=>{
       if(profile.id==='codex-native-v1') {
         expect(asset.body).toMatchObject({provider:'codex',minimumVersion:'0.166.0',maximumVersion:'0.166.0'});
         if(version==='v2') expect(asset.body.additionalVersions).toEqual(['0.172.0']);
+      } else {
+        expect(asset.body).toMatchObject({provider:'claude',minimumVersion:'2.1.300',maximumVersion:'2.1.314'});
+        if(version==='v2') expect(asset.body.additionalVersions).toEqual(['2.1.332']);
       }
       total+=profileBytes.length;
     }

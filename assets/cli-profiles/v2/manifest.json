@@ -1,14 +1,14 @@
 {
-  "expiresAt" : 1803832375,
-  "issuedAt" : 1796056375,
+  "expiresAt" : 1803832827,
+  "issuedAt" : 1796056827,
   "keyID" : "release-v1",
   "minimumBrokerVersion" : 2,
   "profiles" : [
     {
-      "byteCount" : 1657,
+      "byteCount" : 1694,
       "id" : "claude-native-v1",
       "path" : "claude-native-v1.json",
-      "sha256" : "acb6a57b5c0a988d8e3e3a3e505a862c0a0ba3ca370d2a7e94133a99650b428d"
+      "sha256" : "2245e4e157e4050dd7588ffb4cc5534ee4c318e2adc8ddcf2ccbc8e3eac4ad49"
     },
     {
       "byteCount" : 1941,
@@ -22,5 +22,5 @@
   ],
   "schemaVersion" : 1,
   "securityFloor" : 1,
-  "sequence" : 3
+  "sequence" : 4
 }

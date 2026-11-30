@@ -1,10 +1,11 @@
 {
   "schemaVersion": 1,
   "id": "claude-native-v1",
-  "revision": 1,
+  "revision": 2,
   "provider": "claude",
   "minimumVersion": "2.1.300",
   "maximumVersion": "2.1.314",
+  "additionalVersions": ["2.1.332"],
   "operations": ["claude.discover", "claude.official-sender", "claude.selected-transcript"],
   "requiredCapabilities": ["claude.discover", "claude.official-sender", "claude.selected-transcript"],
   "selectors": {

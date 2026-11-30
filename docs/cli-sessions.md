@@ -78,8 +78,9 @@ must never enter API assets, environment, NAS, Git or client builds.
 Keep v1 profile bytes compatible with the old decoder: renew its signed manifest
 without adding profile fields. In v2, a signed profile may carry `additionalVersions`:
 exact qualified versions in addition to its existing minimum/maximum range.
-For Codex the base remains `0.166.0` through `0.166.0`, with exactly `0.172.0`
-added in v2. Intervening versions are not qualified. The API serves opaque bytes;
+Claude retains the inclusive range `2.1.300` through `2.1.314`; v2 also qualifies
+exactly `2.1.332`, not `2.1.315` through `2.1.331`. Codex retains `0.166.0`;
+v2 also qualifies exactly `0.172.0`, not the intervening versions. The API serves opaque bytes;
 the broker enforces this policy. Renew each signed manifest before its own expiry
 through the Mac release workflow; never recreate a missing release key or lower
 the security floor. Never reuse one bundle's manifest or signature for the other.
