@@ -111,12 +111,27 @@ export class DeviceRepository {
     return result.rows.map(mapGrant);
   }
 
-  async revokeGrant(ownerAccountId: string, hostId: string, grantId: string): Promise<DeviceGrant | undefined> {
-    const result = await this.db.query<GrantRow>(
-      `update sync_device_grants set revoked_at=now() where id=$1 and host_device_id=$2
-       and owner_account_id=$3 and revoked_at is null returning *`, [grantId, hostId, ownerAccountId],
-    );
-    return result.rows[0] ? mapGrant(result.rows[0]) : undefined;
+  async revokeGrant(ownerAccountId: string, hostId: string, grantId: string): Promise<(DeviceGrant & { endedSessionIds:string[] }) | undefined> {
+    return this.db.transaction(async(query)=>{
+      const result=await query<GrantRow>(
+        `update sync_device_grants set revoked_at=now() where id=$1 and host_device_id=$2
+         and owner_account_id=$3 and revoked_at is null returning *`, [grantId, hostId, ownerAccountId]);
+      const grant=result.rows[0];
+      if(!grant) return undefined;
+      // Hold the grant through cleanup: a later approval must never resurrect an old code lookup.
+      const ended=await query<{id:string;was_active:boolean}>(`with affected as (
+        select id, ended_at is null as was_active from sync_remote_sessions where owner_account_id=$1
+        and (ended_at is null or not recovery_consumed) and (
+          (host_device_id=$2 and controller_device_id=$3)
+          or (purpose='access-code' and host_device_id=$3 and controller_device_id=$2))
+        order by id for update)
+        update sync_remote_sessions s set ended_at=coalesce(s.ended_at,clock_timestamp()),
+          end_reason=case when affected.was_active then 'grant_revoked' else s.end_reason end,
+          recovery_consumed=true,activity_token_hash=null
+        from affected where s.id=affected.id returning s.id, affected.was_active`,
+        [ownerAccountId,hostId,grant.controller_device_id]);
+      return {...mapGrant(grant),endedSessionIds:ended.rows.filter(row=>row.was_active).map(row=>row.id)};
+    });
   }
 
   async audit(ownerAccountId: string, eventType: string, input: { deviceId?: string; sessionId?: string; metadata?: Record<string, unknown> } = {}): Promise<void> {

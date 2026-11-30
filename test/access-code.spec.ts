@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { ForbiddenException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
@@ -18,19 +19,21 @@ function fixture() {
   const host={id:randomUUID(),platform:'macos'};
   const controller={id:randomUUID(),platform:'ios'};
   const grant={id:randomUUID(),scope:'control'};
+  const reverse={id:randomUUID(),scope:'view'};
   const auth={source:'native' as const,databaseId:randomUUID(),platform:'ios' as const,token:'synthetic',csrfHash:'synthetic',
     account:{id:'owner',name:'Synthetic',permission:'member' as const}};
   const endpoint={id:randomUUID(),protocolVersion:2,capabilities:[...SYNC_CAPABILITIES],cliProtocolVersion:1,cliChatProtocolVersion:1};
   const mode={epoch:randomUUID(),expiresAt:new Date(Date.now()+60000).toISOString(),allowBrowser:true};
-  const devices={findOwned:jest.fn().mockResolvedValue(host),findGrant:jest.fn().mockResolvedValue(grant),audit:jest.fn()};
+  const devices={findOwned:jest.fn().mockResolvedValue(host),findGrant:jest.fn().mockImplementation(async(owner,from,to)=>
+    owner!=='owner'?undefined:from===host.id && to===controller.id?grant:from===controller.id && to===host.id?reverse:undefined),audit:jest.fn()};
   const proofs={verify:jest.fn().mockResolvedValue(controller)};
   const modes={require:jest.fn().mockResolvedValue(mode),verifyPin:jest.fn()};
   const sessions={create:jest.fn(async(input)=>({...input,id:randomUUID(),controllerId:input.controllerDeviceId,
-    expiresAt:input.expiresAt.toISOString()})),endIfActive:jest.fn()};
+    expiresAt:input.expiresAt.toISOString()})),findActive:jest.fn().mockResolvedValue({}),endIfActive:jest.fn()};
   const tickets={activeEndpoint:jest.fn().mockResolvedValue(endpoint),issue:jest.fn().mockResolvedValue('ticket')};
   const service=new DeviceService(devices as never,proofs as never,modes as never,sessions as never,tickets as never,
     {forAccount:()=>[]} as never,{} as never,{} as never,new SyncConfigService(testConfig()));
-  const input:ConnectDeviceDto={scope:'control',purpose:'access-code',protocolVersion:2,capabilities:[...SYNC_CAPABILITIES],
+  const input:ConnectDeviceDto={scope:'control',purpose:'access-code',codeUnlockVersion:1,protocolVersion:2,capabilities:[...SYNC_CAPABILITIES],
     controllerDeviceId:controller.id,challengeId:'x'.repeat(32),signature:'YQ=='};
   return {service,host,controller,grant,auth,endpoint,mode,devices,proofs,modes,sessions,tickets,input};
 }
@@ -52,10 +55,11 @@ describe('access-code admission and compatibility',()=>{
     expect(result.session).not.toHaveProperty('cliProtocolVersion');
     expect(result.session).not.toHaveProperty('cliChatProtocolVersion');
     expect(f.sessions.create).toHaveBeenCalledWith(expect.objectContaining({authorizationGrantId:f.grant.id,hostEndpointId:f.endpoint.id}),expect.any(Function));
+    expect(f.sessions.create.mock.calls[0]![0]).not.toHaveProperty('codeUnlockVersion');
     expect(f.proofs.verify).toHaveBeenCalledTimes(1);
     expect(f.modes.verifyPin).not.toHaveBeenCalled();
   });
-  it.each(['browser','pin','view','view-grant','no-grant','no-proof','self','ios-host','android-host','no-host','bad-proof','allowBrowser'] as const)
+  it.each(['browser','pin','view','view-grant','no-grant','no-reverse','no-proof','self','ios-host','android-host','no-host','bad-proof','allowBrowser'] as const)
   ('rejects %s with zero reservations or PIN fallback',async(kind)=>{
     const f=fixture();
     if(kind==='browser') Object.assign(f.auth,{source:'web',platform:'web'});
@@ -63,6 +67,7 @@ describe('access-code admission and compatibility',()=>{
     if(kind==='view') f.input.scope='view';
     if(kind==='view-grant') f.grant.scope='view';
     if(kind==='no-grant') f.devices.findGrant.mockResolvedValue(undefined);
+    if(kind==='no-reverse') f.devices.findGrant.mockResolvedValueOnce(f.grant).mockResolvedValueOnce(undefined);
     if(kind==='no-proof') delete f.input.signature;
     if(kind==='self') f.input.controllerDeviceId=f.host.id;
     if(kind==='ios-host') f.host.platform='ios';
@@ -73,6 +78,28 @@ describe('access-code admission and compatibility',()=>{
     await expect(f.service.connect(f.auth,f.host.id,f.input,'127.0.0.1')).rejects.toThrow();
     expect(f.sessions.create).not.toHaveBeenCalled();expect(f.tickets.issue).not.toHaveBeenCalled();
     expect(f.modes.verifyPin).not.toHaveBeenCalled();
+  });
+  it.each([null,'1',true,0,1.1,2])('rejects invalid codeUnlockVersion %p without coercion',async(value)=>{
+    const input=plainToInstance(ConnectDeviceDto,{...fixture().input,codeUnlockVersion:value});
+    expect((await validate(input)).map(error=>error.property)).toContain('codeUnlockVersion');
+  });
+  it.each(['ios','android','windows','macos'])('uses verified %s controller platform for the compatibility gate',async(platform)=>{
+    const f=fixture();
+    f.controller.platform=platform;
+    Object.assign(f.auth,{platform:platform==='ios' || platform==='android'?'macos':'ios'});
+    delete f.input.codeUnlockVersion;
+    const result=f.service.connect(f.auth,f.host.id,f.input,'127.0.0.1');
+    if(platform==='ios' || platform==='android') {
+      await expect(result).rejects.toMatchObject({status:426,response:{error:'access-code-update-required'}});
+      expect(f.sessions.create).not.toHaveBeenCalled();
+      expect(f.tickets.issue).not.toHaveBeenCalled();
+      expect(f.modes.verifyPin).not.toHaveBeenCalled();
+    } else await expect(result).resolves.toHaveProperty('session.purpose','access-code');
+  });
+  it.each([undefined,'screen','cli'] as const)('rejects unlock version on %s before creating a session',async(purpose)=>{
+    const f=fixture();
+    await expect(f.service.connect(f.auth,f.host.id,{...f.input,purpose},'127.0.0.1')).rejects.toMatchObject({status:400});
+    expect(f.sessions.create).not.toHaveBeenCalled();
   });
   it.each(['host-capability','controller-capability','host-base','controller-base'] as const)('returns426 without fallback for %s',async(kind)=>{
     const f=fixture();
@@ -95,7 +122,9 @@ describe('access-code admission and compatibility',()=>{
   });
   it.each(['screen','cli'] as const)('does not add code authority to ordinary %s snapshots',async(purpose)=>{
     const f=fixture();
+    delete f.input.codeUnlockVersion;
     const result=await f.service.connect(f.auth,f.host.id,{...f.input,purpose,cliProtocolVersion:1},'127.0.0.1');
+    expect(f.devices.findGrant).toHaveBeenCalledTimes(1);
     expect(result.session.capabilities).not.toContain('access-code');
     expect(result.session.cliProtocolVersion).toBe(1);
   });
@@ -103,6 +132,7 @@ describe('access-code admission and compatibility',()=>{
     const f=fixture();Object.assign(f.auth,{source:'web',platform:'web'});
     f.modes.verifyPin.mockResolvedValue(f.mode);
     const input={...f.input,purpose:'screen' as const,code:'123456'};
+    delete input.codeUnlockVersion;
     delete input.controllerDeviceId;delete input.challengeId;delete input.signature;
     const result=await f.service.connect(f.auth,f.host.id,input,'127.0.0.1');
     expect(result.session.capabilities).not.toContain('access-code');
@@ -125,7 +155,7 @@ function signalingFixture() {
     authorizationGrantId:f.grant.id,createdAt:new Date().toISOString(),expiresAt:f.mode.expiresAt,endedAt:null,endReason:null,
     runtimeNamespace:'test',signalingInstanceId:randomUUID(),protocolVersion:2,capabilities:['access-code','bounded-lifetime'],
     hostEndpointId:host.id,lastActivityAt:null,idleDeadline:null};
-  const sessions={findActive:jest.fn().mockResolvedValue(remote),findActiveForHost:jest.fn().mockResolvedValue([remote]),
+  const sessions={findActive:jest.fn().mockResolvedValue(remote),findOwned:jest.fn(),findActiveForHost:jest.fn().mockResolvedValue([remote]),
     installController:jest.fn(async(snapshot:RemoteSession,install:(s:RemoteSession)=>boolean)=>{
       if(!install(snapshot)) throw new Error('install denied');return snapshot;
     }),bindHostEndpoint:jest.fn(),endIfActive:jest.fn(),endForDevice:jest.fn(),endForInstance:jest.fn().mockResolvedValue([])};
@@ -145,6 +175,32 @@ function signalingFixture() {
 }
 
 describe('access-code signaling isolation and race fencing',()=>{
+  it('skips a code lookup whose grants were revoked during bind without rejecting the shared host',async()=>{
+    const f=signalingFixture();
+    f.sessions.bindHostEndpoint.mockRejectedValue(new ForbiddenException());
+    try {
+      await f.internal.registerDevice(f.host);
+      expect(f.sessions.endIfActive).toHaveBeenCalledWith('owner',f.remote.id,'authorization_revoked');
+      expect(f.host.socket.send.mock.calls.map(([raw])=>JSON.parse(raw).type)).toEqual(['ready']);
+      expect(f.host.socket.close).not.toHaveBeenCalled();
+    } finally { await f.service.onModuleDestroy(); }
+  });
+  it.each(['in-flight','already-ended','wrong-host'] as const)('never routes %s revoked lookup signaling',async(kind)=>{
+    const f=signalingFixture();
+    const ended={...f.remote,endedAt:new Date().toISOString(),endReason:'grant_revoked'};
+    if(kind==='wrong-host') ended.hostId=randomUUID();
+    f.sessions.findOwned.mockResolvedValue(ended);
+    if(kind==='in-flight') f.modes.get.mockImplementationOnce(async()=>{
+      f.bus.emit({kind:'session',id:f.remote.id,reason:'grant_revoked'});return {epoch:f.remote.epoch,allowBrowser:true};
+    });
+    else f.sessions.findActive.mockResolvedValue(undefined);
+    try {
+      await f.send(f.host,{type:'answer',sessionId:f.remote.id,sdp:'v=0'});
+      expect(f.controller.socket.send.mock.calls.some(([raw])=>JSON.parse(raw).type==='answer')).toBe(false);
+      if(kind==='wrong-host') expect(f.host.socket.close).toHaveBeenCalled();
+      else expect(f.host.socket.close).not.toHaveBeenCalled();
+    } finally { await f.service.onModuleDestroy(); }
+  });
   it('publishes the same code-only ready/session-start snapshot on Windows',async()=>{
     const f=signalingFixture();
     try {

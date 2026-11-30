@@ -39,7 +39,13 @@ Use the existing `POST /api/devices/:hostId/connect` with `purpose:"access-code"
 `scope:"control"`, protocol/capabilities and the controller's fresh one-use device
 proof. The native authentication session, controller and Mac/Windows host must
 belong to the same owner. Host and controller must differ, and the host must have
-issued a live permanent control grant to that controller. Do not send `code`:
+issued a live permanent control grant to that controller. The controller must
+also have granted at least view access to the desktop; a single directional
+approval is no longer sufficient. A registered iPhone/Android reader must
+send `codeUnlockVersion:1` on this request only. It declares an updated app
+which verifies the owner using system authentication; it is **not** biometric
+attestation and never substitutes for either grant or a valid device proof.
+Do not send `code`:
 even a correct PIN is rejected and never consumed for this purpose. The current
 host mode must allow web/temporary access; its epoch and endpoint remain pinned.
 
@@ -56,7 +62,9 @@ The session snapshot contains only `access-code` and optionally negotiated
 Ordinary screen/CLI snapshots never negotiate `access-code`.
 
 Creation, controller installation and host binding hold existing auth/device/grant
-locks and recheck the current mode/endpoint from inside the transaction. Code-only
+locks, including both directed grants, and recheck the current mode/endpoint
+from inside the transaction. Revoking either grant ends the code lookup. In
+the direction opposite the revoked grant, other session purposes survive. Code-only
 installation/binding refuses a missing live-authority callback. After persistence
 and before signaling publication, mode and endpoint are checked again. Revocation,
 epoch/browser-policy changes, endpoint replacement, expiry and signaling loss
@@ -94,8 +102,25 @@ There are no screen/audio transceivers, capture, input, display selection or CLI
 operations in this session. The server denies display signals and audio/video
 SDP for code-only sessions. It never forwards access-code frames through WSS,
 adds a retrieval HTTP endpoint or stores/logs plaintext codes or request bodies.
-The pre-existing host mode/PIN issuance API is unchanged; stored mode secrets
-remain existing PIN hashes only.
+First enable and full disable keep the existing host mode API. Desktop hosts
+can change an active mode without restarting its lifetime:
+
+| Request | Body in addition to the host's one-use proof | PIN behavior |
+| --- | --- | --- |
+| `PATCH /api/devices/:id/mode/browser` | Current `epoch`, boolean `allowBrowser` | Retains the same PIN; no plaintext is returned. |
+| `POST /api/devices/:id/mode/rotate-code` | Current `epoch` | Replaces the PIN with a different six-digit code and returns it only to the host. |
+
+A real toggle or rotation fences the previous epoch and ends connections
+authorized by it. The original expiration and lockout counters do not reset.
+A disabled browser policy rejects both PIN connections and code retrieval. If
+the host restarted and no longer has the raw PIN, use explicit rotation; the
+server cannot reconstruct the digits from its hash. Deploy the updated API
+before the native clients. Old desktop clients reissue the mode on a toggle;
+update them to get the new behavior. This update requires no new DB migration.
+Existing installations with `SYNC_MODE_MAX_TTL_SECONDS=86400` must explicitly
+change it to `604800` and redeploy to offer the seven-day option. The default
+selected duration is still 12 hours; neither a policy edit nor a PIN rotation
+extends an existing authorization.
 
 ## Migration And Verification
 

@@ -1,4 +1,4 @@
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { ForbiddenException, Injectable, OnModuleDestroy } from '@nestjs/common';
 import { Server as HttpServer, IncomingMessage } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { WebSocket, WebSocketServer, RawData } from 'ws';
@@ -134,9 +134,16 @@ export class SignalingService implements OnModuleDestroy {
           await this.sessions.endIfActive(session.ownerAccountId,session.id,'host_protocol_changed');
           continue;
         }
-        const resumed=await this.sessions.bindHostEndpoint(session,connection.id,()=>
-          this.isCurrent(connection) && !this.stopping && connection.socket.readyState===WebSocket.OPEN &&
-          !this.snapshotRevoked(ended,connection,session),()=>this.modeMatches(session));
+        let resumed:RemoteSession|undefined;
+        try {
+          resumed=await this.sessions.bindHostEndpoint(session,connection.id,()=>
+            this.isCurrent(connection) && !this.stopping && connection.socket.readyState===WebSocket.OPEN &&
+            !this.snapshotRevoked(ended,connection,session),()=>this.modeMatches(session));
+        } catch(error) {
+          if(session.purpose!=='access-code' || !(error instanceof ForbiddenException)) throw error;
+          await this.sessions.endIfActive(session.ownerAccountId,session.id,'authorization_revoked');
+          continue;
+        }
         if(!this.isCurrent(connection)) return;
         if(!resumed || this.snapshotRevoked(ended,connection,resumed)) continue;
         if((resumed.purpose==='access-code' || resumed.androidControlProtocolVersion!==undefined) && !await this.modeMatches(resumed)) {
@@ -208,7 +215,14 @@ export class SignalingService implements OnModuleDestroy {
     try {
       if(display) await this.authSessions.revalidateById(connection.ticket.authSessionId);
       const session=await this.sessions.findActive(message.sessionId);
-      if(!session || !await this.modeMatches(session)) {
+      const modeValid=session && await this.modeMatches(session);
+      if(connection.ticket.role==='device' && (!session || ended.has(session.id))) {
+        // Late ICE/SDP for this endpoint's revoked lookup must not disconnect its other sessions.
+        const row=await this.sessions.findOwned(connection.ticket.ownerAccountId,message.sessionId);
+        if(row?.purpose==='access-code' && row.endReason==='grant_revoked' && row.hostId===connection.ticket.deviceId &&
+          row.hostEndpointId===connection.id) return;
+      }
+      if(!session || !modeValid) {
         if(session) await this.sessions.endIfActive(session.ownerAccountId,session.id,'mode_invalid');
         return this.reject(connection.socket,'session invalid');
       }

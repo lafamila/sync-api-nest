@@ -1048,6 +1048,56 @@ integration('PostgreSQL and Redis security integration', () => {
     await expect(remoteSessions.endOwned(owner.id,ended.id,'revoked')).resolves.toEqual(originalEnd);
   });
 
+  it.each(['snapshot','cleanup'] as const)('revokes Redis authority on a DB %s failure and retries full disable without a key', async (failure)=>{
+    const {owner,host,connected}=await browserFixture();
+    const id=connected.session.id;
+    const disable=()=>modes.set(owner,host,{enabled:false,allowBrowser:false});
+    const fault=failure==='snapshot'
+      ? jest.spyOn(remoteRepository,'snapshotHostEpochs').mockRejectedValueOnce(new Error('test snapshot unavailable'))
+      : jest.spyOn(remoteRepository,'endWhere').mockRejectedValueOnce(new Error('test cleanup unavailable'));
+    try { await expect(disable()).rejects.toThrow('unavailable'); } finally { fault.mockRestore(); }
+    await expect(modes.require(owner.id,host.id)).rejects.toThrow('not active');
+    if (failure==='cleanup') expect(await remoteSessions.findActive(id)).toBeDefined();
+    await expect(disable()).resolves.toEqual({mode:null});
+    expect(await remoteSessions.findOwned(owner.id,id)).toMatchObject({endReason:'mode_disabled'});
+  });
+
+  it('full disable consumes orphaned recovery but spares a session enabled after GETDEL and before SQL cleanup', async()=>{
+    const {owner,host,connected,auth,service,input}=await browserFixture();
+    const retired=connected.session.id;
+    await remoteSessions.endOwned(owner.id,retired,'controller_disconnected');
+    await modes.clear(host.id); // Redis lost the mode; the recovery record is still present.
+    const cleanup=remoteSessions.endDisabledEpochs.bind(remoteSessions);
+    let freshId:string|undefined, freshEpoch:string|undefined;
+    const delayed=jest.spyOn(remoteSessions,'endDisabledEpochs').mockImplementationOnce(async (hostId,epochs)=>{
+      const enabled=await modes.set(owner,host,{enabled:true,allowBrowser:true});
+      freshEpoch=enabled.mode!.epoch;
+      freshId=(await service.connect(auth,host.id,{...input,code:enabled.code},'127.0.0.1')).session.id;
+      return cleanup(hostId,epochs);
+    });
+    try { await modes.set(owner,host,{enabled:false,allowBrowser:false}); } finally { delayed.mockRestore(); }
+    expect((await db.query('select recovery_consumed,activity_token_hash from sync_remote_sessions where id=$1',[retired])).rows[0])
+      .toEqual({recovery_consumed:true,activity_token_hash:null});
+    expect(await remoteSessions.findActive(freshId!)).toMatchObject({epoch:freshEpoch});
+    expect(await modes.require(owner.id,host.id)).toMatchObject({epoch:freshEpoch});
+  });
+
+  it('also closes the epoch admitted between the DB snapshot and GETDEL', async()=>{
+    const {owner,host,connected,auth,service,input}=await browserFixture();
+    await remoteSessions.endOwned(owner.id,connected.session.id,'controller_disconnected');
+    await modes.clear(host.id);
+    let lateId:string|undefined;
+    const snapshot=jest.spyOn(remoteSessions,'snapshotHostEpochs').mockImplementationOnce(async hostId=>{
+      const prior=await remoteRepository.snapshotHostEpochs(hostId);
+      const enabled=await modes.set(owner,host,{enabled:true,allowBrowser:true});
+      lateId=(await service.connect(auth,host.id,{...input,code:enabled.code},'127.0.0.1')).session.id;
+      return prior;
+    });
+    try { await modes.set(owner,host,{enabled:false,allowBrowser:false}); } finally { snapshot.mockRestore(); }
+    expect(await modes.get(owner.id,host.id)).toBeNull();
+    expect(await remoteSessions.findOwned(owner.id,lateId!)).toMatchObject({endReason:'mode_disabled'});
+  });
+
   it('routes only valid signaling roles and replaces host sockets without stale offline cleanup', async()=>{
     const host=await devices.create(account.id,{name:'Socket Mac',platform:'macos',publicKeyDer:Buffer.from('fixture')});
     const mode=await modes.set(account,host,{enabled:true,allowBrowser:true,ttlSeconds:300});

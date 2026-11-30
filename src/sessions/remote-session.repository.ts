@@ -87,7 +87,7 @@ export class RemoteSessionRepository {
     if(cli && (input.cliProtocolVersion!==1 || (input.protocolVersion ?? 1)<2 || input.controllerKind!=='native' ||
       input.scope!=='control' || !input.controllerDeviceId || input.controllerDeviceId===input.hostId ||
       !input.authorizationGrantId || !input.hostEndpointId)) throw new ForbiddenException('CLI sessions require trusted native control');
-    // Global order: auth session, sorted devices, grant, then remote session. Refresh locks only auth.
+    // Global order: auth session, sorted devices, sorted grants, then remote session.
     const auth=await query(`select id from sync_auth_sessions where id=$1 and account_id=$2 and revoked_at is null
       and (($3='browser' and platform='web') or ($3='native' and platform<>'web')) for share`,
       [input.authSessionId,input.ownerAccountId,input.controllerKind]);
@@ -107,11 +107,12 @@ export class RemoteSessionRepository {
       throw new ForbiddenException('Access code lookup requires a desktop host');
     }
     if(input.authorizationGrantId) {
-      const grant=await query(`select id from sync_device_grants where id=$1 and owner_account_id=$2
-        and host_device_id=$3 and controller_device_id=$4 and revoked_at is null
-        and (scope='control' or $5='view') for share`,
-        [input.authorizationGrantId,input.ownerAccountId,input.hostId,input.controllerDeviceId,input.scope]);
-      if(!grant.rowCount) throw new ForbiddenException('Controller trust was revoked');
+      const grants=await query(`select id from sync_device_grants where owner_account_id=$2 and revoked_at is null and (
+        (id=$1 and host_device_id=$3 and controller_device_id=$4 and (scope='control' or $5='view'))
+        or ($6::boolean and host_device_id=$4 and controller_device_id=$3 and scope in ('view','control')))
+        order by id for share`,
+        [input.authorizationGrantId,input.ownerAccountId,input.hostId,input.controllerDeviceId,input.scope,accessCode]);
+      if(grants.rowCount!==(accessCode?2:1)) throw new ForbiddenException('Controller trust was revoked');
     }
     // Expiry may elapse while waiting for any of the locks above, even without a row update.
     const active=await query(`select 1 from sync_auth_sessions where id=$1 and expires_at>clock_timestamp()`,[input.authSessionId]);
@@ -206,6 +207,12 @@ export class RemoteSessionRepository {
     const result = await this.db.query<SessionRow>(
       `select * from sync_remote_sessions where host_device_id=$1 and ${ACTIVE}`, [hostId]);
     return result.rows.map(mapSession);
+  }
+  async snapshotHostEpochs(hostId: string): Promise<string[]> {
+    const result = await this.db.query<{mode_epoch:string}>(
+      `select distinct mode_epoch from sync_remote_sessions where host_device_id=$1
+       and (ended_at is null or (not recovery_consumed and activity_token_hash is not null))`, [hostId]);
+    return result.rows.map(row => row.mode_epoch);
   }
   async endWhere(where: string, params: readonly unknown[], reason: string): Promise<RemoteSession[]> {
     return this.db.transaction(async (query) => {

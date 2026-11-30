@@ -86,6 +86,16 @@ export class SetModeDto extends DeviceProofDto {
   ttlSeconds?: number;
 }
 
+export class ModeEpochDto extends DeviceProofDto {
+  @IsUUID()
+  epoch!: string;
+}
+
+export class SetBrowserModeDto extends ModeEpochDto {
+  @IsBoolean()
+  allowBrowser!: boolean;
+}
+
 export class ApproveGrantDto extends DeviceProofDto {
   @ValidateIf((_value, value) => value !== undefined)
   @IsIn(['view', 'control'])
@@ -96,6 +106,11 @@ export class ApproveGrantDto extends DeviceProofDto {
 }
 
 export class ConnectDeviceDto extends EndpointMetadataDto {
+  @ValidateIf((_value, value) => value !== undefined)
+  @IsInt()
+  @IsIn([1])
+  codeUnlockVersion?: number;
+
   @ValidateIf((_value, value) => value !== undefined)
   @IsInt()
   @IsIn([SYNC_LIMITS.androidControlProtocolVersion])

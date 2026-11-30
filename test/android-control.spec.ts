@@ -105,6 +105,11 @@ describe('Android control admission',()=>{
   });
   it.each(['screen','cli','access-code'] as const)('does not grant desktop %s an Android version',async(purpose)=>{
     const f=fixture();f.host.platform='macos';f.mode.allowBrowser=true;
+    if(purpose==='access-code') {
+      f.input.codeUnlockVersion=1;
+      f.devices.findGrant.mockResolvedValueOnce(f.grant).mockResolvedValueOnce({id:randomUUID(),scope:'view'});
+      Object.assign(f.sessions,{findActive:async()=>({})});
+    }
     Object.assign(f.endpoint,{capabilities:[...SYNC_CAPABILITIES],cliProtocolVersion:1});
     const result=await f.service.connect(f.auth,f.host.id,{...f.input,purpose,capabilities:[...SYNC_CAPABILITIES],cliProtocolVersion:1},'127.0.0.1');
     expect(result.session).not.toHaveProperty('androidControlProtocolVersion');
@@ -222,8 +227,9 @@ describe('Android grants, modes and request compatibility',()=>{
   });
   it('enables the first Android input mode before socket/capture; legacy Redis modes default false',async()=>{
     const f=fixture();let raw:string|null=null;
-    const redis={key:(...p:string[])=>p.join(':'),client:{get:async()=>raw,set:jest.fn(async(_key,value)=>{raw=value;}),del:jest.fn()}};
-    const sessions={endForHost:jest.fn()};
+    const redis={key:(...p:string[])=>p.join(':'),client:{get:async()=>raw,set:async(_key:string,value:string)=>{const prev=raw;raw=value;return prev;},
+      getdel:async()=>{const prev=raw;raw=null;return prev;}}};
+    const sessions={snapshotHostEpochs:jest.fn().mockResolvedValue([]),endDisabledEpochs:jest.fn()};
     const modes=new ModeService(new SyncConfigService(testConfig()),redis as never,sessions as never);
     const enabled=await modes.set(f.auth.account,f.host as never,{enabled:true,allowBrowser:false,allowControl:true});
     expect(enabled.mode?.allowControl).toBe(true);expect(enabled).not.toHaveProperty('code');
@@ -232,7 +238,7 @@ describe('Android grants, modes and request compatibility',()=>{
     expect((await modes.get('owner',f.host.id))?.allowControl).toBe(false);
     await expect(modes.set(f.auth.account,{...f.host,platform:'ios'} as never,{enabled:true,allowBrowser:false,allowControl:true})).rejects.toThrow('Android-only');
     await modes.set(f.auth.account,f.host as never,{enabled:false,allowBrowser:false});
-    expect(sessions.endForHost).toHaveBeenCalledWith(f.host.id,'mode_disabled');
+    expect(sessions.endDisabledEpochs).toHaveBeenCalledWith(f.host.id,[enabled.mode!.epoch]);
   });
   it('restricts request version metadata to ticket/connect, rejects null/unsupported and leaves old DTOs valid',async()=>{
     const proof={deviceId:randomUUID(),challengeId:'x'.repeat(32),signature:'YQ=='};

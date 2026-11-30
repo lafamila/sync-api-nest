@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { SYNC_LIMITS } from '../generated/sync-wire';
 
 export interface SyncConfig {
   nodeEnv: string;
@@ -52,6 +53,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): SyncConfig {
   const redisUrl = required(env.REDIS_URL, 'REDIS_URL');
   const explicitOrigins = csv(env.SYNC_ALLOWED_ORIGINS).map((value) => normalizeOrigin(value, 'SYNC_ALLOWED_ORIGINS'));
   const sessionEncryptionKey = decodeEncryptionKey(env.SYNC_SESSION_ENCRYPTION_KEY);
+  const { minimumModeSeconds, defaultModeSeconds, maximumModeSeconds } = SYNC_LIMITS;
+  const modeMaxTtlSeconds = integer(env.SYNC_MODE_MAX_TTL_SECONDS, maximumModeSeconds, minimumModeSeconds, maximumModeSeconds);
 
   return {
     nodeEnv: env.NODE_ENV ?? 'development',
@@ -84,8 +87,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): SyncConfig {
     loginRatePerIp: integer(env.SYNC_LOGIN_RATE_PER_IP, 20, 3, 300),
     loginRateGlobal: integer(env.SYNC_LOGIN_RATE_GLOBAL, 120, 10, 3000),
     deviceChallengeTtlSeconds: integer(env.SYNC_DEVICE_CHALLENGE_TTL_SECONDS, 120, 30, 600),
-    modeDefaultTtlSeconds: integer(env.SYNC_MODE_DEFAULT_TTL_SECONDS, 43_200, 300, 86_400),
-    modeMaxTtlSeconds: integer(env.SYNC_MODE_MAX_TTL_SECONDS, 86_400, 300, 604_800),
+    modeDefaultTtlSeconds: Math.min(modeMaxTtlSeconds, integer(env.SYNC_MODE_DEFAULT_TTL_SECONDS, defaultModeSeconds, minimumModeSeconds, maximumModeSeconds)),
+    modeMaxTtlSeconds,
     pinFailureLimit: integer(env.SYNC_PIN_FAILURE_LIMIT, 5, 1, 20),
     pinPepper: optional(env.SYNC_PIN_PEPPER),
     ticketTtlSeconds: integer(env.SYNC_TICKET_TTL_SECONDS, 60, 10, 300),

@@ -71,26 +71,32 @@ integration('access-code isolated DB authority, migrations and real lock races',
     }
   },15000);
 
-  async function fixture(platform:'macos'|'windows'='macos') {
+  async function fixture(platform:'macos'|'windows'='macos',controllerPlatform:'ios'|'android'|'macos'|'windows'='android') {
     const account={id:`access-code-test-${randomUUID()}`,name:'Synthetic Fixture',permission:'member' as const};
     const pair=generateKeyPairSync('ec',{namedCurve:'prime256v1'}),key=pair.publicKey.export({format:'der',type:'spki'});
     const host=await devices.create(account.id,{name:'Synthetic desktop',platform,publicKeyDer:key,protocolVersion:2});
-    const controller=await devices.create(account.id,{name:'Synthetic native',platform:'android',publicKeyDer:key,protocolVersion:2});
+    const controller=await devices.create(account.id,{name:'Synthetic native',platform:controllerPlatform,publicKeyDer:key,protocolVersion:2});
     const grant=await devices.rememberGrant(account.id,host.id,controller.id,'control');
+    const reverse=await devices.rememberGrant(account.id,controller.id,host.id,'view');
     const authId=await authSessions.create({token:randomOpaque(48),csrfToken:randomOpaque(),account,platform:'android',
       accessToken:'synthetic-access',refreshToken:'synthetic-refresh',accessTokenExpiresAt:new Date(Date.now()+600000)});
     const auth={databaseId:authId,source:'native' as const,platform:'android' as const,token:'synthetic',csrfHash:'synthetic',account};
     const mode=await modes.set(account,host,{enabled:true,allowBrowser:true,ttlSeconds:300});
     const endpoint={id:randomUUID(),protocolVersion:2,capabilities:['access-code','bounded-lifetime'],cliProtocolVersion:1,cliChatProtocolVersion:1};
     await redis.client.set(redis.key('presence',host.id),JSON.stringify(endpoint),'EX',60);
-    const input=async(controllerId=controller.id):Promise<ConnectDeviceDto>=>{
+    const proof=async(controllerId:string)=>{
       const challenge=await proofs.challenge(account,controllerId);
-      return {protocolVersion:2,purpose:'access-code',scope:'control',capabilities:['access-code','bounded-lifetime'],
-        controllerDeviceId:controllerId,challengeId:challenge.id,
+      return {deviceId:controllerId,challengeId:challenge.id,
         signature:sign('sha256',Buffer.from(deviceProof(controllerId,challenge.id,challenge.nonce)),pair.privateKey).toString('base64')};
     };
+    const input=async(controllerId=controller.id,purpose:NonNullable<ConnectDeviceDto['purpose']>='access-code'):Promise<ConnectDeviceDto>=>{
+      const {challengeId,signature}=await proof(controllerId);
+      return {protocolVersion:2,purpose,scope:'control',capabilities:['access-code','bounded-lifetime'],
+        ...(purpose==='access-code'?{codeUnlockVersion:1}:{}),controllerDeviceId:controllerId,challengeId,signature};
+    };
     const connect=async()=>service.connect(auth,host.id,await input(),'127.0.0.1');
-    return {account,host,controller,grant,auth,mode,endpoint,input,connect,key};
+    const revokeReverse=async()=>service.revokeGrant(auth,controller.id,reverse.id,await proof(controller.id));
+    return {account,host,controller,grant,reverse,auth,mode,endpoint,input,connect,key,revokeReverse};
   }
 
   async function hold(sql:string,params:unknown[]) {
@@ -191,6 +197,15 @@ integration('access-code isolated DB authority, migrations and real lock races',
     const events=await db.query('select metadata from sync_access_events where session_id=$1',[connected.session.id]);
     expect(events.rows.map(event=>event.metadata)).toEqual([{scope:'control',controllerKind:'native'}]);
   });
+  it.each(['ios','android','macos','windows'] as const)('gates legacy lookup using the registered %s proof signer',async(platform)=>{
+    const f=await fixture('macos',platform),input=await f.input();
+    delete input.codeUnlockVersion;
+    const result=service.connect(f.auth,f.host.id,input,'127.0.0.1');
+    if(platform==='ios' || platform==='android') {
+      await expect(result).rejects.toMatchObject({status:426,response:{error:'access-code-update-required'}});
+      expect(await sessions.listOwned(f.account.id)).toEqual([]);
+    } else await expect(result).resolves.toHaveProperty('session.purpose','access-code');
+  });
   it('requires live-authority callbacks at every code-only repository boundary',async()=>{
     const f=await fixture(),connected=await f.connect(),snapshot=(await sessions.findActive(connected.session.id))!;
     const input={...snapshot,controllerDeviceId:snapshot.controllerDeviceId!,hostEndpointId:snapshot.hostEndpointId!,
@@ -203,29 +218,36 @@ integration('access-code isolated DB authority, migrations and real lock races',
   });
   it('coexists with ordinary screen/CLI but serializes duplicate code pairs and ordinary hosts',async()=>{
     const f=await fixture();
-    const screen=await service.connect(f.auth,f.host.id,{...await f.input(),purpose:'screen'},'127.0.0.1');
+    const screen=await service.connect(f.auth,f.host.id,await f.input(f.controller.id,'screen'),'127.0.0.1');
     const results=await Promise.allSettled([f.connect(),f.connect()]);
     expect(results.filter(result=>result.status==='fulfilled')).toHaveLength(1);
     expect(results.filter(result=>result.status==='rejected')).toHaveLength(1);
-    await expect(service.connect(f.auth,f.host.id,{...await f.input(),purpose:'screen'},'127.0.0.1')).rejects.toMatchObject({status:409});
+    await expect(service.connect(f.auth,f.host.id,await f.input(f.controller.id,'screen'),'127.0.0.1')).rejects.toMatchObject({status:409});
     const other=await devices.create(f.account.id,{name:'Other native',platform:'ios',publicKeyDer:f.key,protocolVersion:2});
     await devices.rememberGrant(f.account.id,f.host.id,other.id,'control');
+    await devices.rememberGrant(f.account.id,other.id,f.host.id,'view');
     await service.connect(f.auth,f.host.id,await f.input(other.id),'127.0.0.1');
     const active=await sessions.listOwned(f.account.id);expect(active).toHaveLength(3);
     for(const code of active.filter(row=>row.purpose==='access-code')) await sessions.endOwned(f.account.id,code.id,'controller_ended');
     expect((await sessions.findActive(screen.session.id))!.id).toBe(screen.session.id);
     await sessions.endOwned(f.account.id,screen.session.id,'controller_ended');
-    const cli=await service.connect(f.auth,f.host.id,{...await f.input(),purpose:'cli',cliProtocolVersion:1},'127.0.0.1');
+    const cli=await service.connect(f.auth,f.host.id,{...await f.input(f.controller.id,'cli'),cliProtocolVersion:1},'127.0.0.1');
     await f.connect();expect(await sessions.findActive(cli.session.id)).toBeDefined();
   });
-  it.each(['browser','pin','view','view-grant','reverse-grant','self','cross-owner','bad-proof','mobile','allowBrowser'] as const)
+  it.each(['browser','pin','view','view-grant','reverse-only','forward-only','wrong-reverse-owner','wrong-reverse-pair','self','cross-owner','bad-proof','mobile','allowBrowser'] as const)
   ('rejects actual %s without code rows or PIN consumption',async(kind)=>{
     const f=await fixture();const input=await f.input(),auth={...f.auth};
     if(kind==='browser') Object.assign(auth,{source:'web',platform:'web'});
     if(kind==='pin') input.code=f.mode.code;
     if(kind==='view') input.scope='view';
     if(kind==='view-grant') await db.query("update sync_device_grants set scope='view' where id=$1",[f.grant.id]);
-    if(kind==='reverse-grant') { await devices.revokeGrant(f.account.id,f.host.id,f.grant.id);await devices.rememberGrant(f.account.id,f.controller.id,f.host.id,'control'); }
+    if(kind==='reverse-only') await devices.revokeGrant(f.account.id,f.host.id,f.grant.id);
+    if(kind==='forward-only') await f.revokeReverse();
+    if(kind==='wrong-reverse-owner') await db.query("update sync_device_grants set owner_account_id='unrelated-owner' where id=$1",[f.reverse.id]);
+    if(kind==='wrong-reverse-pair') {
+      const other=await devices.create(f.account.id,{name:'Other desktop',platform:'windows',publicKeyDer:f.key});
+      await db.query('update sync_device_grants set controller_device_id=$2 where id=$1',[f.reverse.id,other.id]);
+    }
     if(kind==='self') input.controllerDeviceId=f.host.id;
     if(kind==='cross-owner') auth.account={...f.account,id:'unrelated-synthetic-owner'};
     if(kind==='bad-proof') input.signature=Buffer.alloc(64).toString('base64');
@@ -237,18 +259,56 @@ integration('access-code isolated DB authority, migrations and real lock races',
       expect(pin).not.toHaveBeenCalled();expect(await sessions.listOwned(f.account.id)).toEqual([]);
     } finally { pin.mockRestore(); }
   });
-  it.each(['host','controller','auth','grant'] as const)('rechecks %s revocation while create waits on real row locks',async(kind)=>{
+  it.each(['screen','cli'] as const)('reverse revoke ends only the dependent lookup alongside %s and another code pair',async(purpose)=>{
+    const f=await fixture();
+    const ordinary=await service.connect(f.auth,f.host.id,{...await f.input(f.controller.id,purpose),cliProtocolVersion:1},'127.0.0.1');
+    const code=await f.connect(),snapshot=(await sessions.findActive(code.session.id))!;
+    await sessions.installController(snapshot,()=>true,liveAuthority(snapshot));
+    const other=await devices.create(f.account.id,{name:'Other phone',platform:'ios',publicKeyDer:f.key});
+    await devices.rememberGrant(f.account.id,f.host.id,other.id,'control');
+    await devices.rememberGrant(f.account.id,other.id,f.host.id,'view');
+    const otherCode=await service.connect(f.auth,f.host.id,await f.input(other.id),'127.0.0.1');
+    // A screen session in the actual revoked direction retains the original revocation policy.
+    const {mode}=await modes.set(f.account,f.controller,{enabled:true,allowBrowser:false,ttlSeconds:300});
+    if(!mode) throw new Error('Expected active fixture mode');
+    const direct=await sessions.create({ownerAccountId:f.account.id,hostId:f.controller.id,controllerDeviceId:f.host.id,
+      controllerKind:'native',scope:'view',epoch:mode.epoch,authSessionId:f.auth.databaseId,
+      authorizationGrantId:f.reverse.id,expiresAt:new Date(mode.expiresAt)});
+    const events=jest.fn(),unsubscribe=bus.subscribe(events);
+    try {
+      await f.revokeReverse();
+      expect(events.mock.calls.map(([event])=>event).sort((a,b)=>a.id.localeCompare(b.id))).toEqual(
+        [snapshot.id,direct.id].sort().map(id=>({kind:'session',id,reason:'grant_revoked'})));
+      expect((await sessions.listOwned(f.account.id)).map(row=>row.id).sort()).toEqual([ordinary.session.id,otherCode.session.id].sort());
+      expect(await sessions.findOwned(f.account.id,snapshot.id)).toMatchObject({endReason:'grant_revoked'});
+      await expect(f.connect()).rejects.toMatchObject({status:403});
+      await devices.rememberGrant(f.account.id,f.controller.id,f.host.id,'view');
+      await expect(sessions.installController(snapshot,()=>true,liveAuthority(snapshot))).rejects.toMatchObject({status:403});
+      await expect(sessions.bindHostEndpoint(snapshot,f.endpoint.id,()=>true,liveAuthority(snapshot))).resolves.toBeUndefined();
+      await expect(f.connect()).resolves.toHaveProperty('session.purpose','access-code');
+    } finally { unsubscribe(); }
+  });
+  it('does not require a reverse control grant or end the lookup on a reverse control-to-view change',async()=>{
+    const f=await fixture();
+    await devices.rememberGrant(f.account.id,f.controller.id,f.host.id,'control');
+    const code=await f.connect();
+    await devices.rememberGrant(f.account.id,f.controller.id,f.host.id,'view');
+    const snapshot=(await sessions.findActive(code.session.id))!;
+    await expect(sessions.installController(snapshot,()=>true,liveAuthority(snapshot))).resolves.toMatchObject({id:code.session.id});
+  });
+  it.each(['host','controller','auth','grant','reverse'] as const)('rechecks %s revocation while create waits on real row locks',async(kind)=>{
     const f=await fixture();const input=await f.input();
-    const table=kind==='auth'?'sync_auth_sessions':kind==='grant'?'sync_device_grants':'sync_devices';
-    const id=kind==='host'?f.host.id:kind==='controller'?f.controller.id:kind==='auth'?f.auth.databaseId:f.grant.id;
+    const table=kind==='auth'?'sync_auth_sessions':kind==='grant' || kind==='reverse'?'sync_device_grants':'sync_devices';
+    const id=kind==='host'?f.host.id:kind==='controller'?f.controller.id:kind==='auth'?f.auth.databaseId:f[kind].id;
     const lock=await hold(`update ${table} set revoked_at=clock_timestamp() where id=$1`,[id]);
     await rejectWithLock(lock,()=>service.connect(f.auth,f.host.id,input,'127.0.0.1'));
     expect(await sessions.listOwned(f.account.id)).toEqual([]);
   });
-  it.each(['install','bind'] as const)('rechecks grant revocation while %s waits on the real grant lock',async(operation)=>{
+  it.each([['install','grant'],['install','reverse'],['bind','grant'],['bind','reverse']] as const)
+  ('rechecks %s while waiting on the real %s lock',async(operation,direction)=>{
     const f=await fixture(),connected=await f.connect(),snapshot=(await sessions.findActive(connected.session.id))!;
     const install=jest.fn(()=>true);
-    const lock=await hold('update sync_device_grants set revoked_at=clock_timestamp() where id=$1',[f.grant.id]);
+    const lock=await hold('update sync_device_grants set revoked_at=clock_timestamp() where id=$1',[f[direction].id]);
     await rejectWithLock(lock,()=>operation==='install'?sessions.installController(snapshot,install,liveAuthority(snapshot)):
       sessions.bindHostEndpoint(snapshot,f.endpoint.id,install,liveAuthority(snapshot)));
     expect(install).not.toHaveBeenCalled();
@@ -258,6 +318,20 @@ integration('access-code isolated DB authority, migrations and real lock races',
     const install=jest.fn(()=>true);
     const lock=await hold("update sync_remote_sessions set expires_at=clock_timestamp()-interval '1 second' where id=$1",[snapshot.id]);
     await rejectWithLock(lock,()=>sessions.installController(snapshot,install,liveAuthority(snapshot)));expect(install).not.toHaveBeenCalled();
+  });
+  it('holds reverse trust through installation and ends the installed row when revocation follows',async()=>{
+    const f=await fixture(),code=await f.connect(),snapshot=(await sessions.findActive(code.session.id))!;
+    let reached!:()=>void,release!:()=>void;
+    const locked=new Promise<void>(resolve=>{reached=resolve;}),waiting=new Promise<void>(resolve=>{release=resolve;});
+    const install=jest.fn(()=>true);
+    const installing=sessions.installController(snapshot,install,async()=>{reached();await waiting;return liveAuthority(snapshot)();});
+    await Promise.race([locked,installing.then(()=>{throw new Error('Expected installation to reach its authority check');})]);
+    const revoking=f.revokeReverse();
+    try { await Promise.race([waitBlocked(),revoking.then(()=>{throw new Error('Revocation did not wait for installation');})]); }
+    finally { release();await Promise.all([installing,revoking]); }
+    expect(install).toHaveBeenCalledTimes(1);
+    expect(await sessions.findActive(snapshot.id)).toBeUndefined();
+    expect(await sessions.findOwned(f.account.id,snapshot.id)).toMatchObject({endReason:'grant_revoked'});
   });
   it.each(['scope','controller','capabilities','purpose'] as const)('refuses forged %s discovery snapshots during install/bind',async(kind)=>{
     const f=await fixture(),connected=await f.connect(),snapshot=(await sessions.findActive(connected.session.id))!;
@@ -290,14 +364,15 @@ integration('access-code isolated DB authority, migrations and real lock races',
     expect((await pending).error).toMatchObject({status:403});expect(install).not.toHaveBeenCalled();
     if(operation==='create') expect(await sessions.listOwned(f.account.id)).toEqual([]);
   });
-  it.each(['mode','endpoint','allowBrowser'] as const)('ends only the new code reservation if %s changes after INSERT',async(kind)=>{
+  it.each(['mode','endpoint','allowBrowser','reverse-revoked'] as const)('ends only the new code reservation if %s changes after INSERT',async(kind)=>{
     const f=await fixture();
-    const screen=await service.connect(f.auth,f.host.id,{...await f.input(),purpose:'screen'},'127.0.0.1');
+    const screen=await service.connect(f.auth,f.host.id,await f.input(f.controller.id,'screen'),'127.0.0.1');
     const create=sessions.create.bind(sessions);
     let inserted=false;
     const spy=jest.spyOn(sessions,'create').mockImplementationOnce(async(input,validateAuthority)=>{
       const snapshot=await create(input,validateAuthority);inserted=true;
       if(kind==='endpoint') await redis.client.set(redis.key('presence',f.host.id),JSON.stringify({...f.endpoint,id:randomUUID()}),'EX',60);
+      else if(kind==='reverse-revoked') await f.revokeReverse();
       else {
         // Simulate another mode writer's Redis publication before its durable cleanup; same epoch tests the explicit allowBrowser recheck.
         const mode=await redis.client.get(redis.key('mode',f.host.id));

@@ -63,7 +63,7 @@ describe('endpoint protocol negotiation',()=>{
   it('publishes configured bounds and preserves the existing 12-hour default',()=>{
     const controller=new HealthController(new SyncConfigService(testConfig()),{} as never,{} as never);
     expect(controller.publicConfig()).toMatchObject({protocolVersion:2,minimumProtocolVersion:1,minimumWebProtocolVersion:2,
-      webIdleTimeoutSeconds:900,modeDuration:{minimumSeconds:300,defaultSeconds:43200,maximumSeconds:86400}});
+      webIdleTimeoutSeconds:900,modeDuration:{minimumSeconds:300,defaultSeconds:43200,maximumSeconds:604800}});
   });
 });
 

@@ -76,6 +76,10 @@ rows. No header retains the genuine old enum7/maxItems7/purpose2 response domain
 The header is not permission and does not alter explicit ticket/connect
 declarations or base protocol2. Schema/hash and generated outputs are unchanged
 by this projection; all new native requests, including config probes, opt in.
+For mobile code lookup, the native connect request must also send
+`codeUnlockVersion: 1` after a successful local device-owner check. It is
+a client compatibility declaration, not an attestation. The server independently
+requires valid device proof and two live grants; no browser can request a code.
 
 ## CLI Chat1
 

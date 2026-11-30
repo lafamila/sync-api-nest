@@ -50,6 +50,13 @@ export class RemoteSessionService implements OnModuleInit, OnModuleDestroy {
     return (await this.end('owner_account_id=$1 and id=$2',[ownerId,id],reason))[0];
   }
   endForHost(hostId: string, reason: string) { return this.end('host_device_id=$1', [hostId], reason); }
+  endForHostEpoch(hostId: string, epoch: string, reason: string) {
+    return this.end('host_device_id=$1 and mode_epoch=$2', [hostId,epoch], reason);
+  }
+  snapshotHostEpochs(hostId: string) { return this.repository.snapshotHostEpochs(hostId); }
+  endDisabledEpochs(hostId: string, epochs: string[]) {
+    return this.end('host_device_id=$1 and mode_epoch=any($2::uuid[])', [hostId,epochs], 'mode_disabled');
+  }
   endForHostEndpoint(hostId:string,endpointId:string,reason:string) {
     return this.end('host_device_id=$1 and host_endpoint_id=$2',[hostId,endpointId],reason);
   }

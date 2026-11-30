@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, HttpException, Injectable, NotFoundException } from '@nestjs/common';
 import { AuthSessionContext } from '../common/request';
 import { RevocationBusService } from '../common/revocation-bus.service';
 import { IceService } from '../ice/ice.service';
@@ -6,9 +6,9 @@ import { RedisService } from '../redis/redis.service';
 import { SyncConfigService } from '../config/config.service';
 import { RemoteSessionService } from '../sessions/remote-session.service';
 import { TicketService } from '../signaling/ticket.service';
-import { ApproveGrantDto, BrowserRecoveryDto, CapabilityUpdateDto, ConnectDeviceDto, DeviceProofDto, RegisterDeviceDto, SetModeDto } from './device.dto';
+import { ApproveGrantDto, BrowserRecoveryDto, CapabilityUpdateDto, ConnectDeviceDto, DeviceProofDto, ModeEpochDto, RegisterDeviceDto, SetBrowserModeDto, SetModeDto } from './device.dto';
 import { DeviceProofService } from './device-proof.service';
-import { DeviceRepository } from './device.repository';
+import { Device, DeviceRepository } from './device.repository';
 import { ModeService } from './mode.service';
 import { EndpointFeatures, endpointFeatures, negotiate, requireAndroidControlProtocol, requireAccessCodeProtocol, requireBoundedHost, requireCliProtocol, requireCliChatProtocol, requireWebProtocol, supportsSession } from '../common/protocol';
 import { randomOpaque, sha256 } from '../common/crypto';
@@ -67,6 +67,16 @@ export class DeviceService {
     return result;
   }
 
+  async setBrowserMode(session: AuthSessionContext, id: string, input: SetBrowserModeDto) {
+    const host = await this.proofs.verify(session.account, input, id);
+    return this.modes.editDesktop(session.account, host, input.epoch, { allowBrowser:input.allowBrowser });
+  }
+
+  async rotateCode(session: AuthSessionContext, id: string, input: ModeEpochDto) {
+    const host = await this.proofs.verify(session.account, input, id);
+    return this.modes.editDesktop(session.account, host, input.epoch, 'rotate-code');
+  }
+
   async listGrants(session: AuthSessionContext, hostId: string) {
     if (!await this.devices.findOwned(session.account.id,hostId)) throw new NotFoundException('Device not found');
     const grants = await this.devices.listGrants(session.account.id,hostId);
@@ -90,13 +100,16 @@ export class DeviceService {
     await this.proofs.verify(session.account,proof,hostId);
     const grant = await this.devices.revokeGrant(session.account.id,hostId,grantId);
     if (!grant) throw new NotFoundException('Grant not found');
-    await this.sessions.endForPair(hostId,grant.controllerDeviceId,'grant_revoked');
+    for(const id of grant.endedSessionIds) this.revocations.emit({kind:'session',id,reason:'grant_revoked'});
     return { ok:true };
   }
 
   async connect(session: AuthSessionContext, hostId: string, input: ConnectDeviceDto, ip: string) {
     const purpose=input.purpose ?? 'screen';
     const accessCode=purpose==='access-code';
+    if(!accessCode && input.codeUnlockVersion!==undefined) {
+      throw new BadRequestException('codeUnlockVersion is only valid for access-code lookup');
+    }
     let chat=!accessCode && input.cliChatProtocolVersion!==undefined;
     if(accessCode && (session.source!=='native' || input.scope!=='control' || input.code!==undefined)) {
       throw new ForbiddenException('Access code lookup requires trusted native control without PIN access');
@@ -145,8 +158,9 @@ export class DeviceService {
         if(purpose==='cli' || chat || accessCode) throw new ForbiddenException('Controller must differ from the host');
         throw new BadRequestException('Host and controller devices must differ');
       }
+      let verifiedController:Device;
       try {
-        await this.proofs.verify(session.account, {
+        verifiedController=await this.proofs.verify(session.account, {
           deviceId:controllerDeviceId, challengeId:input.challengeId, signature:input.signature,
         });
       } catch(error) {
@@ -158,7 +172,13 @@ export class DeviceService {
       const requiresPin = !grantAllows;
       if(grantAllows) authorizationGrantId=grant.id;
       if((purpose==='cli' || chat) && (!grant || grant.scope!=='control')) throw new ForbiddenException('CLI sessions require a control grant');
-      if(accessCode && (!grant || grant.scope!=='control')) throw new ForbiddenException('Access code lookup requires a control grant');
+      if(accessCode && (grant?.scope!=='control' || !await this.devices.findGrant(session.account.id,controllerDeviceId,hostId))) {
+        throw new ForbiddenException('Access code lookup requires a host control grant and reciprocal device trust');
+      }
+      // A compatibility gate for official mobile clients, not proof of local authentication.
+      if(accessCode && isMobile(verifiedController.platform) && input.codeUnlockVersion!==1) {
+        throw new HttpException({statusCode:426,error:'access-code-update-required',message:'Update the mobile controller to support access code unlock'},426);
+      }
       if(androidControl && (!grant || grant.scope!=='control')) throw new ForbiddenException('Android control requires an explicit control grant');
       if (requiresPin) {
         if(isMobile(host.platform) || !mode.allowBrowser) {
@@ -205,6 +225,7 @@ export class DeviceService {
       if(currentMode.epoch!==mode.epoch || (accessCode && !currentMode.allowBrowser) || (androidControl && currentMode.allowControl!==true) || currentEndpoint?.id!==endpoint.id || !supportsSession(currentEndpoint,features)) {
         throw new ForbiddenException('Remote mode changed during connection authorization');
       }
+      if(accessCode && !await this.sessions.findActive(remote.id)) throw new ForbiddenException('Access code lookup is no longer active');
       const ticket = await this.tickets.issue({ role:'controller', ownerAccountId:session.account.id,
         sessionId:remote.id,browser:session.source === 'web',authSessionId:session.databaseId });
       await this.devices.audit(session.account.id,'session_created',{ deviceId:hostId,sessionId:remote.id,metadata:{ scope:input.scope,controllerKind:remote.controllerKind } });
